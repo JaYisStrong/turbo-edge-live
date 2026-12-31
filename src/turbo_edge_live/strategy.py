@@ -16,14 +16,14 @@ import math
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 
-from turbo_edge_live.config import DEFAULT_WINDOW_LOCK_MAX_ASK, DEFAULT_WINDOW_LOCK_SHARES
+from turbo_edge_live.config import DEFAULT_WINDOW_LOCK_SHARES
 from turbo_edge_live.domain import ALLOWED_ASSETS, OrderPlan, Side, Stage, Strategy, Window
 from turbo_edge_live.money import CENT
 from turbo_edge_live.orderbook import OrderBook, favored_side
 from turbo_edge_live.volatility import normal_cdf, sigma_remaining
 
 STAGE_EARLY_MS = (15_000, 450_000)
-STAGE_LOCK_MS = (360_000, 855_000)
+STAGE_LOCK_MS = (450_000, 855_000)
 WINDOW_SECONDS = 900
 SHARES = 5
 PACE_BOOST_ENABLED = False
@@ -31,13 +31,17 @@ FAIR_VALUE_ASK_RANGE = (Decimal("0.52"), Decimal("0.75"))
 FAIR_VALUE_MIN_EDGE = Decimal("0.025")
 FAIR_VALUE_MIN_SPREAD = Decimal("0.01")
 FLAT_STRIKE_MIN_MOVE = Decimal("0.0012")
-WINDOW_LOCK_MIN_Z = Decimal("0.90")
-WINDOW_LOCK_LATE_MIN_Z = Decimal("0.70")
-WINDOW_LOCK_LATE_TIER_MS = 600_000
-WINDOW_LOCK_HIGH_ASK_THRESHOLD = Decimal("0.84")
+WINDOW_LOCK_MIN_Z = Decimal("1.00")
+WINDOW_LOCK_LATE_MIN_Z = Decimal("0.85")
+WINDOW_LOCK_LATE_TIER_MS = 660_000
+WINDOW_LOCK_HIGH_ASK_THRESHOLD = Decimal("0.81")
 WINDOW_LOCK_HIGH_ASK_MIN_Z = Decimal("1.10")
 WINDOW_LOCK_MIN_ASK = Decimal("0.72")
-WINDOW_LOCK_MAX_ASK = DEFAULT_WINDOW_LOCK_MAX_ASK
+WINDOW_LOCK_MAX_ASK = Decimal("0.83")
+WINDOW_LOCK_DOGE_MAX_ASK = Decimal("0.81")
+WINDOW_LOCK_DOGE_Z_PENALTY = Decimal("0.20")
+WINDOW_LOCK_MAX_SPREAD = Decimal("0.02")
+WINDOW_LOCK_MIN_NET_EDGE = Decimal("0.04")
 WINDOW_LOCK_SHARES = DEFAULT_WINDOW_LOCK_SHARES
 TAKER_FEE_RATES: dict[str, Decimal] = {
     "BTC": Decimal("0.05"),
@@ -212,9 +216,19 @@ def evaluate_window_lock(
         max_ask = Decimal(str(max_ask))
     if not max_ask.is_finite():
         return None
-    if not (WINDOW_LOCK_MIN_ASK <= favored_ask <= max_ask):
+    effective_max_ask = min(
+        max_ask,
+        WINDOW_LOCK_DOGE_MAX_ASK if inp.asset == "DOGE" else WINDOW_LOCK_MAX_ASK,
+    )
+    if not (WINDOW_LOCK_MIN_ASK <= favored_ask <= effective_max_ask):
         return None
     book = inp.books[side]
+    best_bid = book.best_bid()
+    if best_bid is None:
+        return None
+    spread = favored_ask - best_bid
+    if spread > WINDOW_LOCK_MAX_SPREAD:
+        return None
     top_size = int(book.asks.get(favored_ask, 0))
     if top_size < shares:
         return None
@@ -233,17 +247,22 @@ def evaluate_window_lock(
     if sigma_rem is None or sigma_rem <= 0:
         return None
     z = direction.direction * x / sigma_rem
+    required_z = (
+        WINDOW_LOCK_MIN_Z
+        if elapsed_ms < WINDOW_LOCK_LATE_TIER_MS
+        else WINDOW_LOCK_LATE_MIN_Z
+    )
     if favored_ask > WINDOW_LOCK_HIGH_ASK_THRESHOLD:
-        required_z = WINDOW_LOCK_HIGH_ASK_MIN_Z
-    elif elapsed_ms < WINDOW_LOCK_LATE_TIER_MS:
-        required_z = WINDOW_LOCK_MIN_Z
-    else:
-        required_z = WINDOW_LOCK_LATE_MIN_Z
+        required_z = max(required_z, WINDOW_LOCK_HIGH_ASK_MIN_Z)
+    if inp.asset == "DOGE":
+        required_z += WINDOW_LOCK_DOGE_Z_PENALTY
     if not math.isfinite(z) or Decimal(str(z)) < required_z:
         return None
     p_model = normal_cdf(z)
     taker_fee = taker_fee_per_share(shares, favored_ask, inp.asset)
     net_edge = Decimal(str(p_model)) - favored_ask - taker_fee
+    if net_edge < WINDOW_LOCK_MIN_NET_EDGE:
+        return None
     snapshot: dict[str, object] = {
         "strategy": Strategy.WINDOW_LOCK.value,
         "stage": Stage.STAGE_LOCK.value,
@@ -254,6 +273,8 @@ def evaluate_window_lock(
         "s0": str(inp.s0),
         "favored_ask": str(favored_ask),
         "favored_ask_size": top_size,
+        "best_bid": str(best_bid),
+        "spread": str(spread),
         "limit_price": str(favored_ask),
         "shares": shares,
         "sigma_1m": inp.sigma_1m,
@@ -264,8 +285,9 @@ def evaluate_window_lock(
         "p_model": p_model,
         "taker_fee": str(taker_fee),
         "net_edge": str(net_edge),
+        "min_net_edge": str(WINDOW_LOCK_MIN_NET_EDGE),
         "min_ask": str(WINDOW_LOCK_MIN_ASK),
-        "max_ask": str(max_ask),
+        "max_ask": str(effective_max_ask),
         "elapsed_ms": elapsed_ms,
         "elapsed_sec": elapsed_sec,
         "post_only": False,

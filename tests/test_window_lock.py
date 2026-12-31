@@ -44,14 +44,14 @@ from turbo_edge_live.strategy import (
 from turbo_edge_live.volatility import normal_cdf, sigma_remaining
 
 NOW_MS = (T0 + 60) * 1000
-LOCK_MS = (T0 + 430) * 1000
+LOCK_MS = (T0 + 460) * 1000
 
 
 def _make_lock_input(
     *,
-    elapsed_ms: int = 430_000,
+    elapsed_ms: int = 460_000,
     z: float = 2.0,
-    ask: str = "0.85",
+    ask: str = "0.80",
     ask_size: int = 50,
     asset: str = "DOGE",
     sigma: float = 0.005,
@@ -76,11 +76,11 @@ def _make_lock_input(
     up_size = ask_size if direction == "UP" else 10
     down_size = ask_size if direction == "DOWN" else 10
     up_book.set_snapshot(
-        [(favored_ask - Decimal("0.05"), 10)],
+        [(up_ask - Decimal("0.01"), 10)],
         [(up_ask, up_size)],
     )
     down_book.set_snapshot(
-        [(low_ask - Decimal("0.01"), 10)],
+        [(down_ask - Decimal("0.01"), 10)],
         [(down_ask, down_size)],
     )
     return StrategyInput(
@@ -96,116 +96,129 @@ def _make_lock_input(
 
 
 def test_evaluate_window_lock_happy_path_snapshot() -> None:
-    plan = evaluate_window_lock(_make_lock_input(elapsed_ms=430_000, z=2.0, ask="0.85"))
+    plan = evaluate_window_lock(_make_lock_input(elapsed_ms=460_000, z=2.0, ask="0.80"))
     assert plan is not None
     assert plan.strategy is Strategy.WINDOW_LOCK
     assert plan.stage is Stage.STAGE_LOCK
     assert plan.side is Side.UP
-    assert plan.limit_price == Decimal("0.85")
+    assert plan.limit_price == Decimal("0.80")
     assert plan.shares == DEFAULT_WINDOW_LOCK_SHARES == 10
     snap = plan.snapshot
     assert snap["shares"] == 10
-    assert Decimal(str(snap["min_z"])) == Decimal("1.10")
+    assert Decimal(str(snap["min_z"])) == Decimal("1.20")
     assert snap["strategy"] == "window_lock"
     assert snap["stage"] == "stage_lock"
-    assert snap["favored_ask"] == "0.85"
-    assert snap["elapsed_ms"] == 430_000
-    assert float(snap["z"]) >= 0.9
+    assert snap["favored_ask"] == "0.80"
+    assert snap["best_bid"] == "0.79"
+    assert snap["spread"] == "0.01"
+    assert snap["max_ask"] == "0.81"
+    assert snap["min_net_edge"] == "0.04"
+    assert snap["elapsed_ms"] == 460_000
+    assert float(snap["z"]) >= 1.2
     assert 0 < float(snap["p_model"]) < 1
-    assert Decimal(str(snap["net_edge"])) > 0
+    assert Decimal(str(snap["net_edge"])) >= Decimal("0.04")
     assert snap["post_only"] is False
 
 
 @pytest.mark.parametrize(
     ("elapsed_ms", "expected"),
     [
-        (359_999, False),
-        (360_000, True),
-        (599_999, True),
-        (600_000, True),
+        (449_999, False),
+        (450_000, True),
+        (659_999, True),
+        (660_000, True),
         (855_000, True),
         (855_001, False),
         (870_000, False),
     ],
 )
 def test_evaluate_window_lock_time_gate(elapsed_ms: int, expected: bool) -> None:
-    inp = _make_lock_input(elapsed_ms=elapsed_ms, z=3.0, ask="0.85")
+    inp = _make_lock_input(elapsed_ms=elapsed_ms, z=3.0, ask="0.80")
     assert (evaluate_window_lock(inp) is not None) is expected
 
 
 @pytest.mark.parametrize(
     ("elapsed_ms", "z", "expected"),
     [
-        (430_000, 0.89, False),
-        (430_000, 0.91, True),
-        (599_999, 0.91, True),
-        (600_000, 0.69, False),
-        (600_000, 0.71, True),
-        (855_000, 0.71, True),
-        (855_000, 0.69, False),
+        (450_000, 1.19, False),
+        (450_000, 1.21, True),
+        (659_999, 1.21, True),
+        (660_000, 1.04, False),
+        (660_000, 1.06, True),
+        (855_000, 1.06, True),
+        (855_000, 1.04, False),
     ],
 )
 def test_evaluate_window_lock_time_tiered_min_z(
     elapsed_ms: int, z: float, expected: bool
 ) -> None:
-    inp = _make_lock_input(elapsed_ms=elapsed_ms, z=z, ask="0.80")
+    inp = _make_lock_input(elapsed_ms=elapsed_ms, z=z, ask="0.72")
     assert (evaluate_window_lock(inp) is not None) is expected
 
 
 @pytest.mark.parametrize(
     ("elapsed_ms", "ask", "z", "expected"),
     [
-        (430_000, "0.84", 0.91, True),
-        (430_000, "0.85", 1.09, False),
-        (430_000, "0.85", 1.11, True),
-        (700_000, "0.84", 0.71, True),
-        (700_000, "0.85", 1.09, False),
-        (700_000, "0.85", 1.11, True),
+        (450_000, "0.80", 0.99, False),
+        (450_000, "0.80", 1.01, True),
+        (450_000, "0.82", 1.09, False),
+        (450_000, "0.82", 1.11, True),
+        (700_000, "0.72", 0.84, False),
+        (700_000, "0.72", 0.86, True),
+        (700_000, "0.82", 1.09, False),
+        (700_000, "0.82", 1.11, True),
     ],
 )
 def test_evaluate_window_lock_high_ask_z_guard(
     elapsed_ms: int, ask: str, z: float, expected: bool
 ) -> None:
-    inp = _make_lock_input(elapsed_ms=elapsed_ms, z=z, ask=ask)
+    inp = _make_lock_input(asset="XRP", elapsed_ms=elapsed_ms, z=z, ask=ask)
     assert (evaluate_window_lock(inp) is not None) is expected
 
 
 @pytest.mark.parametrize(
-    ("ask", "expected"),
-    [("0.71", False), ("0.72", True), ("0.86", True), ("0.87", False)],
+    ("asset", "ask", "expected"),
+    [
+        ("DOGE", "0.71", False),
+        ("DOGE", "0.72", True),
+        ("DOGE", "0.81", True),
+        ("DOGE", "0.82", False),
+        ("XRP", "0.83", True),
+        ("XRP", "0.84", False),
+    ],
 )
-def test_evaluate_window_lock_ask_band(ask: str, expected: bool) -> None:
-    inp = _make_lock_input(elapsed_ms=420_000, z=4.0, ask=ask)
+def test_evaluate_window_lock_ask_band(
+    asset: str, ask: str, expected: bool
+) -> None:
+    inp = _make_lock_input(
+        asset=asset, elapsed_ms=460_000, z=4.0, ask=ask
+    )
     assert (evaluate_window_lock(inp) is not None) is expected
 
 
-def test_evaluate_window_lock_max_ask_override() -> None:
-    inp = _make_lock_input(elapsed_ms=420_000, z=4.0, ask="0.87")
-    assert evaluate_window_lock(inp, max_ask=Decimal("0.86")) is None
-    assert evaluate_window_lock(inp, max_ask=Decimal("0.87")) is not None
+def test_evaluate_window_lock_max_ask_cannot_exceed_cap() -> None:
+    capped = _make_lock_input(asset="XRP", elapsed_ms=460_000, z=4.0, ask="0.84")
+    assert evaluate_window_lock(capped, max_ask=Decimal("0.90")) is None
+    inp = _make_lock_input(asset="XRP", elapsed_ms=460_000, z=4.0, ask="0.79")
+    assert evaluate_window_lock(inp, max_ask=Decimal("0.78")) is None
+    assert evaluate_window_lock(inp, max_ask=Decimal("0.80")) is not None
 
 
-def test_evaluate_window_lock_accepts_negative_post_fee_ev() -> None:
-    inp = _make_lock_input(elapsed_ms=430_000, z=0.955, ask="0.83")
-    p_model = Decimal(str(normal_cdf(0.955)))
-    fee = taker_fee_per_share(DEFAULT_WINDOW_LOCK_SHARES, Decimal("0.83"), "DOGE")
-    assert p_model - Decimal("0.83") > 0
-    assert p_model - Decimal("0.83") - fee < 0
-    plan = evaluate_window_lock(inp)
-    assert plan is not None
-    assert Decimal(str(plan.snapshot["net_edge"])) <= 0
-    assert Decimal(str(plan.snapshot["taker_fee"])) == fee
-    below_ask = evaluate_window_lock(
-        _make_lock_input(elapsed_ms=430_000, z=0.91, ask="0.83")
+def test_evaluate_window_lock_requires_min_net_edge_and_spread() -> None:
+    low_edge = _make_lock_input(asset="BTC", elapsed_ms=460_000, z=1.01, ask="0.80")
+    assert evaluate_window_lock(low_edge) is None
+    good = evaluate_window_lock(
+        _make_lock_input(asset="BTC", elapsed_ms=460_000, z=1.2, ask="0.80")
     )
-    assert below_ask is not None
-    assert Decimal(str(below_ask.snapshot["net_edge"])) < 0
-    good = evaluate_window_lock(_make_lock_input(elapsed_ms=430_000, z=1.2, ask="0.83"))
     assert good is not None
-    assert Decimal(str(good.snapshot["net_edge"])) > 0
+    assert Decimal(str(good.snapshot["net_edge"])) >= Decimal("0.04")
+    assert Decimal(str(good.snapshot["min_net_edge"])) == Decimal("0.04")
+    wide = _make_lock_input(elapsed_ms=460_000, z=2.0, ask="0.80")
+    wide.books[Side.UP].bids = {Decimal("0.77"): 10}
+    assert evaluate_window_lock(wide) is None
 
 
-def test_window_lock_preflight_accepts_negative_post_fee_ev(
+def test_window_lock_preflight_accepts_positive_net_edge(
     tmp_path: Path, db: Database
 ) -> None:
     async def run() -> None:
@@ -218,21 +231,21 @@ def test_window_lock_preflight_accepts_negative_post_fee_ev(
             clock_ms=lambda: LOCK_MS,
         )
         plan = evaluate_window_lock(
-            _make_lock_input(elapsed_ms=430_000, z=0.955, ask="0.83")
+            _make_lock_input(elapsed_ms=460_000, z=1.3, ask="0.80")
         )
         assert plan is not None
-        assert Decimal(str(plan.snapshot["net_edge"])) < 0
+        assert Decimal(str(plan.snapshot["net_edge"])) >= Decimal("0.04")
         limit = await engine._entry_price_after_preflight(
-            plan, make_preflight("DOGE-UP-TOKEN", tick="0.01"), Decimal("0.83")
+            plan, make_preflight("DOGE-UP-TOKEN", tick="0.01"), Decimal("0.80")
         )
-        assert limit == Decimal("0.83")
+        assert limit == Decimal("0.80")
 
     asyncio.run(run())
 
 
 @pytest.mark.parametrize(("size", "expected"), [(9, False), (10, True)])
 def test_evaluate_window_lock_top_level_size(size: int, expected: bool) -> None:
-    inp = _make_lock_input(elapsed_ms=430_000, z=2.0, ask="0.85", ask_size=size)
+    inp = _make_lock_input(elapsed_ms=460_000, z=2.0, ask="0.80", ask_size=size)
     assert (evaluate_window_lock(inp) is not None) is expected
 
 
@@ -242,16 +255,14 @@ def test_asset_configuration_includes_btc_and_only_blacklists_eth() -> None:
 
 
 def test_evaluate_window_lock_btc_uses_five_percent_taker_fee() -> None:
-    btc_input = _make_lock_input(asset="BTC", elapsed_ms=430_000, z=2.0, ask="0.85")
-    doge_input = _make_lock_input(asset="DOGE", elapsed_ms=430_000, z=2.0, ask="0.85")
+    btc_input = _make_lock_input(asset="BTC", elapsed_ms=460_000, z=2.0, ask="0.80")
+    doge_input = _make_lock_input(asset="DOGE", elapsed_ms=460_000, z=2.0, ask="0.80")
     btc_plan = evaluate_window_lock(btc_input)
     doge_plan = evaluate_window_lock(doge_input)
     assert btc_plan is not None
     assert doge_plan is not None
-    btc_fee = taker_fee_per_share(DEFAULT_WINDOW_LOCK_SHARES, Decimal("0.85"), "BTC")
-    doge_fee = taker_fee_per_share(DEFAULT_WINDOW_LOCK_SHARES, Decimal("0.85"), "DOGE")
-    assert btc_fee == Decimal("0.006375")
-    assert doge_fee == Decimal("0.001275")
+    btc_fee = taker_fee_per_share(DEFAULT_WINDOW_LOCK_SHARES, Decimal("0.80"), "BTC")
+    doge_fee = taker_fee_per_share(DEFAULT_WINDOW_LOCK_SHARES, Decimal("0.80"), "DOGE")
     assert btc_fee == doge_fee * 5
     assert btc_plan.snapshot["asset"] == "BTC"
     assert Decimal(str(btc_plan.snapshot["taker_fee"])) == btc_fee
@@ -263,12 +274,12 @@ def test_evaluate_window_lock_btc_uses_five_percent_taker_fee() -> None:
 
 def test_evaluate_window_lock_asset_and_direction_gates() -> None:
     assert evaluate_window_lock(_make_lock_input(asset="ETH", z=2.0)) is None
-    inp = _make_lock_input(elapsed_ms=430_000, z=2.0, direction="UP")
-    inp.books[Side.UP].asks = {Decimal("0.85"): 50}
-    inp.books[Side.DOWN].asks = {Decimal("0.86"): 50}
+    inp = _make_lock_input(elapsed_ms=460_000, z=2.0, direction="UP")
+    inp.books[Side.UP].asks = {Decimal("0.20"): 50}
+    inp.books[Side.DOWN].asks = {Decimal("0.80"): 50}
     assert evaluate_window_lock(inp) is None
     down_plan = evaluate_window_lock(
-        _make_lock_input(elapsed_ms=430_000, z=2.0, direction="DOWN")
+        _make_lock_input(elapsed_ms=460_000, z=2.0, direction="DOWN")
     )
     assert down_plan is not None and down_plan.side is Side.DOWN
 
@@ -428,9 +439,9 @@ def _prime_lock_asset(
     asset: str,
     now_ms: int,
     *,
-    up_ask: str = "0.85",
+    up_ask: str = "0.80",
     up_size: int = 50,
-    up_bid: str = "0.80",
+    up_bid: str = "0.79",
 ) -> None:
     window = make_window(asset, T0)
     window.open_strike = Decimal("100")
@@ -478,6 +489,7 @@ def test_place_entries_blocks_same_window_double_up(tmp_path: Path, db: Database
             gamma=FakeGamma(),
             heartbeat=FakeHeartbeat(),
             clock_ms=lambda: LOCK_MS,
+            window_lock_persist_ms=0,
         )
         window = make_window("DOGE", T0)
         engine.register_window(window, NOW_MS)
@@ -519,7 +531,7 @@ def test_place_entries_blocks_same_window_double_up(tmp_path: Path, db: Database
         assert len(gw.place_calls) == 1
         call = gw.place_calls[0]
         assert call["post_only"] is False
-        assert call["price"] == Decimal("0.85")
+        assert call["price"] == Decimal("0.80")
         assert call["shares"] == 10
         assert call["token_id"] == "DOGE-UP-TOKEN"
         rec = db.get_order("ord-1")
@@ -613,15 +625,16 @@ def test_place_entries_enforces_window_lock_max_concurrent(tmp_path: Path, db: D
             gamma=FakeGamma(),
             heartbeat=FakeHeartbeat(),
             clock_ms=lambda: LOCK_MS,
+            window_lock_persist_ms=0,
         )
         for asset in ALLOWED_ASSETS:
             _prime_lock_asset(engine, asset, LOCK_MS)
         assert await engine.place_entries(LOCK_MS) == 1
         assert len(gw.place_calls) == 1
         call = gw.place_calls[0]
-        assert call["token_id"] == "BTC-UP-TOKEN"
+        assert call["token_id"] == "DOGE-UP-TOKEN"
         assert call["post_only"] is False
-        assert call["price"] == Decimal("0.85")
+        assert call["price"] == Decimal("0.80")
         assert call["shares"] == 10
         assert db.count_open_window_lock() == 1
         rec = db.get_order("ord-1")
@@ -648,6 +661,7 @@ def test_place_entries_default_allows_two_window_locks(tmp_path: Path, db: Datab
             gamma=FakeGamma(),
             heartbeat=FakeHeartbeat(),
             clock_ms=lambda: LOCK_MS,
+            window_lock_persist_ms=0,
         )
         for asset in ALLOWED_ASSETS:
             _prime_lock_asset(engine, asset, LOCK_MS)
@@ -655,6 +669,176 @@ def test_place_entries_default_allows_two_window_locks(tmp_path: Path, db: Datab
         assert len(gw.place_calls) == 2
         assert [call["shares"] for call in gw.place_calls] == [10, 10]
         assert db.count_open_window_lock() == 2
+
+    asyncio.run(run())
+
+
+def test_place_entries_ranks_window_lock_candidates_by_net_edge_and_z(
+    tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        gw = FakeGateway()
+        settings = make_settings(tmp_path, window_lock_max_concurrent=1)
+        engine = TradingEngine(
+            db,
+            gw,
+            settings,
+            gamma=FakeGamma(),
+            heartbeat=FakeHeartbeat(),
+            clock_ms=lambda: LOCK_MS,
+            window_lock_persist_ms=0,
+        )
+        for asset in ALLOWED_ASSETS:
+            _prime_lock_asset(engine, asset, LOCK_MS)
+        edges = {"BTC": "0.05", "DOGE": "0.20", "XRP": "0.40", "SOL": "0.40"}
+        zs = {"BTC": 2.0, "DOGE": 2.0, "XRP": 1.0, "SOL": 2.0}
+
+        def fake_evaluate(
+            strategy_input: StrategyInput, **_kwargs: Any
+        ) -> OrderPlan:
+            return OrderPlan(
+                strategy=Strategy.WINDOW_LOCK,
+                stage=Stage.STAGE_LOCK,
+                side=Side.UP,
+                limit_price=Decimal("0.80"),
+                shares=DEFAULT_WINDOW_LOCK_SHARES,
+                snapshot={
+                    "strategy": Strategy.WINDOW_LOCK.value,
+                    "stage": Stage.STAGE_LOCK.value,
+                    "asset": strategy_input.asset,
+                    "favored_ask": "0.80",
+                    "net_edge": edges[strategy_input.asset],
+                    "z": zs[strategy_input.asset],
+                },
+            )
+
+        monkeypatch.setattr(engine_module, "evaluate_window_lock", fake_evaluate)
+        assert await engine.place_entries(LOCK_MS) == 1
+        assert len(gw.place_calls) == 1
+        assert gw.place_calls[0]["token_id"] == "SOL-UP-TOKEN"
+
+    asyncio.run(run())
+
+
+def test_place_entries_blocks_alt_up_against_negative_btc_macro(
+    tmp_path: Path, db: Database
+) -> None:
+    async def run() -> None:
+        gw = FakeGateway()
+        settings = make_settings(tmp_path, window_lock_max_concurrent=1)
+        engine = TradingEngine(
+            db,
+            gw,
+            settings,
+            gamma=FakeGamma(),
+            heartbeat=FakeHeartbeat(),
+            clock_ms=lambda: LOCK_MS,
+            window_lock_persist_ms=0,
+        )
+        _prime_lock_asset(engine, "BTC", LOCK_MS)
+        _prime_lock_asset(engine, "DOGE", LOCK_MS)
+        engine.on_spot("BTC", LOCK_MS, Decimal("99.89"), Decimal("99.91"))
+        assert await engine.place_entries(LOCK_MS) == 0
+        assert gw.place_calls == []
+        engine.on_spot("BTC", LOCK_MS, Decimal("100.19"), Decimal("100.21"))
+        assert await engine.place_entries(LOCK_MS) == 1
+        assert len(gw.place_calls) == 1
+        assert gw.place_calls[0]["token_id"] == "DOGE-UP-TOKEN"
+
+    asyncio.run(run())
+
+
+def test_place_entries_requires_15s_signal_persistence_and_resets(
+    tmp_path: Path, db: Database
+) -> None:
+    async def run() -> None:
+        gw = FakeGateway()
+        engine = TradingEngine(
+            db,
+            gw,
+            make_settings(tmp_path),
+            gamma=FakeGamma(),
+            heartbeat=FakeHeartbeat(),
+            clock_ms=lambda: LOCK_MS,
+        )
+        assert engine.window_lock_persist_ms == 15_000
+        _prime_lock_asset(engine, "DOGE", LOCK_MS)
+        assert await engine.place_entries(LOCK_MS) == 0
+        _prime_lock_asset(engine, "DOGE", LOCK_MS + 14_999)
+        assert await engine.place_entries(LOCK_MS + 14_999) == 0
+        _prime_lock_asset(
+            engine, "DOGE", LOCK_MS + 15_000, up_ask="0.90", up_bid="0.89"
+        )
+        assert await engine.place_entries(LOCK_MS + 15_000) == 0
+        _prime_lock_asset(engine, "DOGE", LOCK_MS + 16_000)
+        assert await engine.place_entries(LOCK_MS + 16_000) == 0
+        _prime_lock_asset(engine, "DOGE", LOCK_MS + 30_999)
+        assert await engine.place_entries(LOCK_MS + 30_999) == 0
+        _prime_lock_asset(engine, "DOGE", LOCK_MS + 31_000)
+        assert await engine.place_entries(LOCK_MS + 31_000) == 1
+        assert len(gw.place_calls) == 1
+        assert gw.place_calls[0]["token_id"] == "DOGE-UP-TOKEN"
+
+    asyncio.run(run())
+
+
+def test_window_lock_loss_sets_per_asset_30m_cooldown_only(
+    tmp_path: Path, db: Database
+) -> None:
+    async def run() -> None:
+        gw = FakeGateway()
+        engine = TradingEngine(
+            db,
+            gw,
+            make_settings(tmp_path),
+            gamma=FakeGamma(),
+            heartbeat=FakeHeartbeat(),
+            clock_ms=lambda: LOCK_MS,
+            window_lock_persist_ms=0,
+        )
+        losing = make_window(
+            "DOGE",
+            T0 - 1800,
+            up_token="DOGE-LOSS-UP",
+            down_token="DOGE-LOSS-DOWN",
+            condition_id=f"0x{999:064x}",
+        )
+        engine.register_window(losing, LOCK_MS)
+        db.insert_order(
+            order_id="loss-order",
+            client_order_id="loss-client",
+            exchange_order_id="loss-order",
+            window_id=losing.window_id,
+            asset="DOGE",
+            token_id=losing.up_token_id,
+            side=Side.UP,
+            limit_price=Decimal("0.80"),
+            shares=10,
+            status=OrderStatus.FILLED,
+            placed_ts_ms=LOCK_MS,
+            entry_spot_mid=Decimal("103"),
+            signal_json='{"strategy":"window_lock"}',
+            now_ms=LOCK_MS,
+            strategy="window_lock",
+            stage="stage_lock",
+        )
+        db.add_position_fill(
+            window_id=losing.window_id,
+            asset="DOGE",
+            token_id=losing.up_token_id,
+            side=Side.UP,
+            shares=Decimal("10"),
+            cost_micro=8_000_000,
+            ts_ms=LOCK_MS,
+        )
+        settled = await engine.settle_window(losing, Side.DOWN, LOCK_MS)
+        assert settled is not None and settled.payout_micro == 0
+        assert engine._asset_loss_cooldown_until["DOGE"] == LOCK_MS + 1_800_000
+        _prime_lock_asset(engine, "DOGE", LOCK_MS)
+        _prime_lock_asset(engine, "XRP", LOCK_MS)
+        assert await engine.place_entries(LOCK_MS) == 1
+        assert len(gw.place_calls) == 1
+        assert gw.place_calls[0]["token_id"] == "XRP-UP-TOKEN"
 
     asyncio.run(run())
 

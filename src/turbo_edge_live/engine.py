@@ -148,6 +148,7 @@ class TradingEngine:
         order_poll_interval_ms: int = 1_000,
         risk_interval_ms: int = 1_000,
         settlement_interval_ms: int = 5_000,
+        window_lock_persist_ms: int = 15_000,
         onchain_mismatch_threshold: int = 1,
     ) -> None:
         self.db = db
@@ -165,6 +166,7 @@ class TradingEngine:
         self.order_poll_interval_ms = int(order_poll_interval_ms)
         self.risk_interval_ms = int(risk_interval_ms)
         self.settlement_interval_ms = int(settlement_interval_ms)
+        self.window_lock_persist_ms = max(0, int(window_lock_persist_ms))
         self.onchain_mismatch_threshold = max(1, int(onchain_mismatch_threshold))
 
         self.windows: dict[str, Window] = {}
@@ -184,6 +186,8 @@ class TradingEngine:
         self._last_settlement_ms: int | None = None
         self._winddown_key: str | None = None
         self._entry_cooldown_until: dict[str, int] = {}
+        self._asset_loss_cooldown_until: dict[str, int] = {}
+        self._window_lock_signal_seen: dict[tuple[str, str, Side], int] = {}
         self._reconcile_mismatches: list[str] = []
         self._last_session: SessionState | None = None
         self._startup_done = False
@@ -1273,6 +1277,8 @@ class TradingEngine:
             now_ms,
         )
         strategy = self._window_strategy(window.window_id)
+        if strategy == Strategy.WINDOW_LOCK.value and payout_total == 0:
+            self._asset_loss_cooldown_until[window.asset] = now_ms + 1_800_000
         breaker_before = self.db.get_strategy_breaker(strategy)
         was_halted = bool(breaker_before and breaker_before["halted"])
         updated = self.db.record_strategy_outcome(
@@ -1562,13 +1568,126 @@ class TradingEngine:
         if len(slots) >= 3:
             return 0
         placed = 0
-        for asset in ALLOWED_ASSETS:
+        lock_valid_assets: set[str] = set()
+        precomputed_lock_plans: dict[str, OrderPlan] = {}
+        ordered_assets: list[str] = list(ALLOWED_ASSETS)
+        lock_prescan_done = False
+        max_concurrent_lock = int(self.settings.window_lock_max_concurrent)
+        lock_capacity_left = max(
+            0, max_concurrent_lock - self.db.count_open_window_lock()
+        )
+        if lock_capacity_left > 0 and not lock_halted:
+            lock_prescan_done = True
+            btc_fresh_spot = self.spots.get("BTC")
+            if btc_fresh_spot is not None and not self._spot_fresh("BTC", now_ms):
+                btc_fresh_spot = None
+            btc_window = self._window_for_asset_active("BTC", now_ms)
+            btc_s0 = btc_window.open_strike if btc_window is not None else None
+            if (
+                btc_fresh_spot is not None
+                and btc_window is not None
+                and btc_s0 is None
+            ):
+                btc_s0 = await self.ensure_window_strike(btc_window, now_ms)
+            btc_move: Decimal | None = None
+            if btc_fresh_spot is not None and btc_s0 is not None and btc_s0 > 0:
+                btc_move = (btc_fresh_spot - btc_s0) / btc_s0
+            seen_signals: dict[tuple[str, str, Side], int] = {}
+            lock_candidates: list[
+                tuple[Decimal, Decimal, str, Window, OrderPlan, Decimal]
+            ] = []
+            for asset in ALLOWED_ASSETS:
+                if asset in slots:
+                    continue
+                if now_ms < self._entry_cooldown_until.get(asset, 0):
+                    continue
+                if now_ms < self._asset_loss_cooldown_until.get(asset, 0):
+                    continue
+                window = self._window_for_asset_active(asset, now_ms)
+                if window is None:
+                    continue
+                if now_ms - window.t_start_ms < STAGE_LOCK_MS[0]:
+                    continue
+                if self.db.window_has_trade(asset, window.window_id):
+                    continue
+                spot = self.spots.get(asset)
+                if spot is None or not self._spot_fresh(asset, now_ms):
+                    continue
+                if not (
+                    self._book_fresh(window.window_id, Side.UP, now_ms)
+                    and self._book_fresh(window.window_id, Side.DOWN, now_ms)
+                ):
+                    continue
+                up_book = self._book_for(window.window_id, Side.UP)
+                down_book = self._book_for(window.window_id, Side.DOWN)
+                if not up_book.is_two_sided() or not down_book.is_two_sided():
+                    continue
+                strike = await self.ensure_window_strike(window, now_ms)
+                if strike is None:
+                    continue
+                strategy_input = StrategyInput(
+                    asset=asset,
+                    window=window,
+                    now_ms=now_ms,
+                    spot_mid=spot,
+                    s0=strike,
+                    books={Side.UP: up_book, Side.DOWN: down_book},
+                    sigma_1m=self.sigma_1m(asset),
+                    ticks={
+                        Side.UP: self.token_ticks.get(window.up_token_id, CENT),
+                        Side.DOWN: self.token_ticks.get(
+                            window.down_token_id, CENT
+                        ),
+                    },
+                )
+                plan = evaluate_window_lock(
+                    strategy_input,
+                    max_ask=self.settings.window_lock_max_ask,
+                    shares=int(self.settings.window_lock_shares),
+                )
+                if plan is None:
+                    continue
+                lock_valid_assets.add(asset)
+                if not (
+                    plan.strategy is Strategy.WINDOW_LOCK
+                    and plan.stage is Stage.STAGE_LOCK
+                    and plan.shares == int(self.settings.window_lock_shares)
+                ):
+                    continue
+                key = (window.window_id, asset, plan.side)
+                first_seen = self._window_lock_signal_seen.get(key, now_ms)
+                seen_signals[key] = first_seen
+                if now_ms - first_seen < self.window_lock_persist_ms:
+                    continue
+                if asset != "BTC" and btc_move is not None:
+                    if plan.side is Side.UP and btc_move < Decimal("-0.0003"):
+                        continue
+                    if plan.side is Side.DOWN and btc_move > Decimal("0.0003"):
+                        continue
+                net_edge = Decimal(str(plan.snapshot.get("net_edge", "0")))
+                z_score = Decimal(str(plan.snapshot.get("z", "0")))
+                lock_candidates.append(
+                    (net_edge, z_score, asset, window, plan, spot)
+                )
+            self._window_lock_signal_seen = seen_signals
+            lock_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            for _, _, asset, _, plan, _ in lock_candidates:
+                precomputed_lock_plans[asset] = plan
+            ranked_assets = [item[2] for item in lock_candidates]
+            ordered_assets = ranked_assets + [
+                asset for asset in ALLOWED_ASSETS if asset not in lock_valid_assets
+            ]
+        else:
+            self._window_lock_signal_seen.clear()
+        for asset in ordered_assets:
             if len(slots) >= 3:
                 break
             if asset in slots:
                 continue
             cooldown = self._entry_cooldown_until.get(asset, 0)
             if now_ms < cooldown:
+                continue
+            if now_ms < self._asset_loss_cooldown_until.get(asset, 0):
                 continue
             window = self._window_for_asset_active(asset, now_ms)
             if window is None:
@@ -1607,18 +1726,27 @@ class TradingEngine:
             )
             elapsed_ms = now_ms - window.t_start_ms
             plan: OrderPlan | None = None
-            if (
+            if lock_prescan_done:
+                if (
+                    asset in precomputed_lock_plans
+                    and self.db.count_open_window_lock() < max_concurrent_lock
+                ):
+                    plan = precomputed_lock_plans[asset]
+            elif (
                 elapsed_ms >= STAGE_LOCK_MS[0]
                 and not lock_halted
-                and self.db.count_open_window_lock()
-                < int(self.settings.window_lock_max_concurrent)
+                and self.db.count_open_window_lock() < max_concurrent_lock
             ):
                 plan = evaluate_window_lock(
                     strategy_input,
                     max_ask=self.settings.window_lock_max_ask,
                     shares=int(self.settings.window_lock_shares),
                 )
-            if plan is None and not fvm_blocked:
+            if (
+                plan is None
+                and not fvm_blocked
+                and asset not in lock_valid_assets
+            ):
                 plan = evaluate_fair_value_maker(strategy_input)
             if plan is None:
                 continue

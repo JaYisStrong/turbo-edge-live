@@ -116,22 +116,24 @@ def test_adverse_selection_math() -> None:
     assert not is_quote_expired(1000, 6_999)
 
 
-def test_session_pht_boundaries() -> None:
+def test_session_pht_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TURBO_EDGE_SESSION_GUARD", raising=False)
+
     def state_at(day: int, hour: int, minute: int, second: int = 0):
         dt = datetime(2026, 1, day, hour, minute, second, tzinfo=PHT)
         return session_state(dt.astimezone(UTC))
 
     midnight = state_at(1, 0, 0)
-    assert midnight.in_blackout and not midnight.entries_allowed and not midnight.cancel_all_due
+    assert not midnight.in_blackout and midnight.entries_allowed and not midnight.cancel_all_due
     just_before = state_at(1, 5, 29, 59)
-    assert just_before.in_blackout and not just_before.entries_allowed
+    assert not just_before.in_blackout and just_before.entries_allowed
     allowed = state_at(1, 5, 30)
     assert allowed.entries_allowed and not allowed.in_blackout and allowed.reason is None
     day = state_at(1, 12, 0)
     assert day.entries_allowed and day.pht_date == "2026-01-01"
     assert day.minute_key == "2026-01-01T12:00"
     winddown = state_at(1, 23, 59)
-    assert winddown.in_wind_down and winddown.cancel_all_due and not winddown.entries_allowed
+    assert not winddown.in_wind_down and not winddown.cancel_all_due and winddown.entries_allowed
     assert state_at(1, 23, 58).entries_allowed
     # naive datetime treated as UTC and int accepted as epoch ms
     naive = datetime(2025, 12, 31, 21, 30, tzinfo=UTC).replace(tzinfo=None)
@@ -140,6 +142,15 @@ def test_session_pht_boundaries() -> None:
     assert session_state(ms).entries_allowed
     assert to_pht(datetime(2026, 1, 1, 0, 0, tzinfo=UTC)).hour == 8
     assert now_utc_from_ms(0).tzinfo == UTC
+
+    monkeypatch.setenv("TURBO_EDGE_SESSION_GUARD", "1")
+    for hour, minute in ((0, 0), (5, 29), (5, 30), (12, 0), (23, 58), (23, 59)):
+        state = state_at(1, hour, minute)
+        assert not state.in_blackout
+        assert not state.in_wind_down
+        assert not state.cancel_all_due
+        assert state.entries_allowed
+        assert state.reason is None
 
 
 def test_orderbook_operations() -> None:

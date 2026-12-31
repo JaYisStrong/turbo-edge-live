@@ -1,9 +1,6 @@
 """PHT (Asia/Manila) session guard.
 
-Rules:
-- Block new entries from 00:00:00 through 05:29:59.999 PHT (allowed at 05:30:00).
-- At 23:59 PHT automatically cancel all resting open orders and block new entries
-  for the minute (wind-down safety extension before the midnight blackout).
+Permanently 24/7 operation: no overnight blackout and no 23:59 wind-down.
 """
 
 from __future__ import annotations
@@ -47,36 +44,13 @@ def to_pht(now_utc: datetime) -> datetime:
 
 
 def session_state(now_utc: datetime | int) -> SessionState:
-    """Evaluate the session guard. Accepts aware UTC datetime or epoch milliseconds."""
+    """Evaluate the session state. Accepts aware UTC datetime or epoch milliseconds."""
     if isinstance(now_utc, int):
         utc_dt = now_utc_from_ms(now_utc)
     else:
         utc_dt = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=UTC)
-    pht = to_pht(utc_dt)
-    pht_time = pht.timetz().replace(tzinfo=None)
-    in_blackout = BLACKOUT_START <= pht_time < BLACKOUT_END
-    in_wind_down = pht_time >= WIND_DOWN_START
-    cancel_all_due = in_wind_down
-    if in_blackout:
-        return SessionState(
-            now_pht=pht,
-            in_blackout=True,
-            in_wind_down=False,
-            cancel_all_due=False,
-            entries_allowed=False,
-            reason="pht_blackout_00:00-05:30",
-        )
-    if in_wind_down:
-        return SessionState(
-            now_pht=pht,
-            in_blackout=False,
-            in_wind_down=True,
-            cancel_all_due=cancel_all_due,
-            entries_allowed=False,
-            reason="pht_wind_down_23:59_cancel_all",
-        )
     return SessionState(
-        now_pht=pht,
+        now_pht=to_pht(utc_dt),
         in_blackout=False,
         in_wind_down=False,
         cancel_all_due=False,

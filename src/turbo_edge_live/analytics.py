@@ -183,16 +183,18 @@ def _window_bounds(now_ms: int) -> dict[str, Any]:
 
 
 def _manila_session(now_ms: int) -> dict[str, Any]:
-    now = datetime.fromtimestamp(now_ms / 1000, tz=UTC).astimezone(MANILA_TZ)
-    hm = (now.hour, now.minute)
-    if hm < (SESSION_OPEN_HOUR, SESSION_OPEN_MINUTE):
+    from turbo_edge_live.session import session_state
+
+    state = session_state(now_ms)
+    now = state.now_pht
+    if state.in_blackout:
         open_dt = now.replace(
             hour=SESSION_OPEN_HOUR, minute=SESSION_OPEN_MINUTE, second=0, microsecond=0
         )
         remaining = open_dt - now
         status = "BLACKOUT"
         open_now = False
-    elif hm >= (23, 59):
+    elif state.in_wind_down:
         end_dt = now.replace(hour=23, minute=59, second=59, microsecond=0)
         remaining = end_dt - now
         status = "WIND-DOWN"
@@ -201,7 +203,7 @@ def _manila_session(now_ms: int) -> dict[str, Any]:
         close = now.replace(hour=23, minute=59, second=0, microsecond=0)
         remaining = close - now
         status = "ACTIVE"
-        open_now = True
+        open_now = state.entries_allowed
     secs = max(0, int(remaining.total_seconds()))
     hh = secs // 3600
     mm = (secs % 3600) // 60
@@ -212,7 +214,7 @@ def _manila_session(now_ms: int) -> dict[str, Any]:
         "status": status,
         "is_active": open_now,
         "window_text": "05:30–23:59 PHT",
-        "blackout_text": "00:00–05:30 PHT",
+        "blackout_text": "24/7 (No Blackout)",
         "countdown": f"{hh:02d}:{mm:02d}:{ss:02d}",
         "countdown_label": "to session close" if open_now else "to session open",
     }

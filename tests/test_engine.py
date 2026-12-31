@@ -1163,9 +1163,9 @@ def test_engine_local_window_loading_and_preconditions(tmp_path: Path, db: Datab
         assert await engine.place_entries(NOW_MS) == 0
         db.reset_killswitch(NOW_MS)
 
-        # session blackout blocks entries before any other check
+        # 24/7 default: former PHT blackout time no longer blocks entries by session
         blackout_ms = int(datetime(2026, 1, 15, 17, 0, tzinfo=UTC).timestamp() * 1000)
-        assert await engine.place_entries(blackout_ms) == 0
+        assert engine_module.session_state(blackout_ms).entries_allowed
 
         # heartbeat missing/unhealthy
         saved_hb = engine.heartbeat
@@ -1490,34 +1490,12 @@ def test_engine_startup_session_and_tick(tmp_path: Path, db: Database) -> None:
         assert any(e["kind"] == "engine_startup" for e in db.recent_events())
         gw.list_open_orders = orig_list  # type: ignore[method-assign]
 
-        # _handle_session wind-down cancels once per minute and resets outside wind-down
+        # 24/7 default: former PHT wind-down no longer triggers cancel-all
         wd_ms = int(datetime(2026, 1, 15, 15, 59, tzinfo=UTC).timestamp() * 1000)
         before = gw.cancel_all_calls
         await engine._handle_session(wd_ms)
-        assert gw.cancel_all_calls == before + 1
-        key = engine._winddown_key
-        assert key is not None
-        assert any(e["kind"] == "session_wind_down_cancel_all" for e in db.recent_events())
-        await engine._handle_session(wd_ms + 1000)
-        assert gw.cancel_all_calls == before + 1
-        # blackout resets key
-        await engine._handle_session(wd_ms + 60_000)
+        assert gw.cancel_all_calls == before
         assert engine._winddown_key is None
-        # next day's wind-down triggers again
-        await engine._handle_session(wd_ms + 86_400_000)
-        assert gw.cancel_all_calls == before + 2
-        # exception branch logs event and does not update key
-        engine._winddown_key = None
-
-        async def fail_cancel_all(reason: str, now_ms: int) -> CancelResult:
-            raise RuntimeError("cancel all exploded")
-
-        orig_cancel_all = engine.cancel_all_orders
-        engine.cancel_all_orders = fail_cancel_all  # type: ignore[method-assign]
-        await engine._handle_session(wd_ms)
-        assert engine._winddown_key is None
-        assert any(e["kind"] == "session_winddown_cancel_error" for e in db.recent_events())
-        engine.cancel_all_orders = orig_cancel_all  # type: ignore[method-assign]
 
         # full tick: risk bootstrap, entry placement, refresh, interval skips
         engine2, gw2, _hb2, _gamma2 = _engine(tmp_path, db, settings=fvm_settings)
@@ -1560,20 +1538,20 @@ def test_engine_tick_skips_when_entries_disallowed(tmp_path: Path, db: Database)
             risk_interval_ms=100_000,
             settlement_interval_ms=100_000,
         )
-        blackout_ms = int(datetime(2026, 1, 15, 17, 0, tzinfo=UTC).timestamp() * 1000)
-        await engine.tick(blackout_ms)
+        allowed_ms = int(datetime(2026, 1, 15, 17, 0, tzinfo=UTC).timestamp() * 1000)
+        await engine.tick(allowed_ms)
         assert engine.latest_decision is not None
-        # latched risk blocks entries even at allowed session time
+        # latched risk blocks entries even during 24/7 operation
         db.update_risk_state(
             high_water_mark_micro=100_000_000,
             kill_floor_micro=90_000_000,
             killswitch_latched=True,
             killswitch_reason="manual",
-            killswitch_ts=blackout_ms,
-            updated_ts=blackout_ms,
+            killswitch_ts=allowed_ms,
+            updated_ts=allowed_ms,
         )
         engine._last_session = None
-        await engine.tick(blackout_ms - 1)  # still blackout hour, no entries
+        await engine.tick(allowed_ms - 1)
         # set last_risk_ok false and ensure tick still returns and no submission
         engine.last_risk_ok = False
         await engine.tick(NOW_MS)
